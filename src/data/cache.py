@@ -62,10 +62,30 @@ class Cache:
         self._company_news_cache[ticker] = self._merge_data(self._company_news_cache.get(ticker), data, key_field="date")
 
 
-# Global cache instance
-_cache = Cache()
+# Global cache instance — resolved lazily so the right backend is chosen
+# once at startup based on environment variables.
+_cache = None
 
 
-def get_cache() -> Cache:
-    """Get the global cache instance."""
+def get_cache():
+    """Return the appropriate cache backend.
+
+    If ``MONGODB_URI`` is set in the environment a persistent
+    :class:`~src.data.mongo_cache.MongoCache` is returned.  Otherwise the
+    lightweight in-memory :class:`Cache` is used.
+    """
+    global _cache
+    if _cache is None:
+        import os
+
+        if os.environ.get("MONGODB_URI"):
+            try:
+                from src.data.mongo_cache import MongoCache
+
+                _cache = MongoCache()
+            except Exception as exc:  # pragma: no cover
+                print(f"[cache] MongoDB unavailable ({exc}), falling back to in-memory cache.")
+                _cache = Cache()
+        else:
+            _cache = Cache()
     return _cache

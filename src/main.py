@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
@@ -83,9 +84,22 @@ def run_hedge_fund(
             },
         )
 
+        decisions = parse_hedge_fund_response(final_state["messages"][-1].content)
+        analyst_signals = final_state["data"]["analyst_signals"]
+
+        # Persist results to MongoDB when MONGODB_URI is configured.
+        run_id = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        try:
+            from src.data.mongo import store_analyst_signals, store_trading_decisions
+            store_analyst_signals(analyst_signals, run_id=run_id)
+            if decisions:
+                store_trading_decisions(decisions, run_id=run_id)
+        except Exception:  # noqa: BLE001
+            pass  # MongoDB persistence is best-effort; never break the main flow.
+
         return {
-            "decisions": parse_hedge_fund_response(final_state["messages"][-1].content),
-            "analyst_signals": final_state["data"]["analyst_signals"],
+            "decisions": decisions,
+            "analyst_signals": analyst_signals,
         }
     finally:
         # Stop progress tracking

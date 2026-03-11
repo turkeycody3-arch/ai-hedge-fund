@@ -5,6 +5,7 @@ import requests
 import time
 
 from src.data.cache import get_cache
+from src.data.mongo_store import get_mongo_store
 from src.data.models import (
     CompanyNews,
     CompanyNewsResponse,
@@ -21,6 +22,8 @@ from src.data.models import (
 
 # Global cache instance
 _cache = get_cache()
+# MongoDB persistent store (falls back gracefully if MongoDB is unavailable)
+_mongo = get_mongo_store()
 
 
 def _make_api_request(url: str, headers: dict, method: str = "GET", json_data: dict = None, max_retries: int = 3) -> requests.Response:
@@ -58,15 +61,19 @@ def _make_api_request(url: str, headers: dict, method: str = "GET", json_data: d
 
 
 def get_prices(ticker: str, start_date: str, end_date: str, api_key: str = None) -> list[Price]:
-    """Fetch price data from cache or API."""
-    # Create a cache key that includes all parameters to ensure exact matches
+    """Fetch price data from in-memory cache, MongoDB, or API (in that order)."""
     cache_key = f"{ticker}_{start_date}_{end_date}"
-    
-    # Check cache first - simple exact match
+
+    # 1. In-memory cache (fastest)
     if cached_data := _cache.get_prices(cache_key):
         return [Price(**price) for price in cached_data]
 
-    # If not in cache, fetch from API
+    # 2. MongoDB persistent cache
+    if mongo_data := _mongo.get_prices(cache_key):
+        _cache.set_prices(cache_key, mongo_data)
+        return [Price(**price) for price in mongo_data]
+
+    # 3. Live API
     headers = {}
     financial_api_key = api_key or os.environ.get("FINANCIAL_DATASETS_API_KEY")
     if financial_api_key:
@@ -77,7 +84,6 @@ def get_prices(ticker: str, start_date: str, end_date: str, api_key: str = None)
     if response.status_code != 200:
         return []
 
-    # Parse response with Pydantic model
     try:
         price_response = PriceResponse(**response.json())
         prices = price_response.prices
@@ -87,8 +93,9 @@ def get_prices(ticker: str, start_date: str, end_date: str, api_key: str = None)
     if not prices:
         return []
 
-    # Cache the results using the comprehensive cache key
-    _cache.set_prices(cache_key, [p.model_dump() for p in prices])
+    price_dicts = [p.model_dump() for p in prices]
+    _cache.set_prices(cache_key, price_dicts)
+    _mongo.set_prices(cache_key, price_dicts)
     return prices
 
 
@@ -99,15 +106,19 @@ def get_financial_metrics(
     limit: int = 10,
     api_key: str = None,
 ) -> list[FinancialMetrics]:
-    """Fetch financial metrics from cache or API."""
-    # Create a cache key that includes all parameters to ensure exact matches
+    """Fetch financial metrics from in-memory cache, MongoDB, or API (in that order)."""
     cache_key = f"{ticker}_{period}_{end_date}_{limit}"
-    
-    # Check cache first - simple exact match
+
+    # 1. In-memory cache
     if cached_data := _cache.get_financial_metrics(cache_key):
         return [FinancialMetrics(**metric) for metric in cached_data]
 
-    # If not in cache, fetch from API
+    # 2. MongoDB persistent cache
+    if mongo_data := _mongo.get_financial_metrics(cache_key):
+        _cache.set_financial_metrics(cache_key, mongo_data)
+        return [FinancialMetrics(**metric) for metric in mongo_data]
+
+    # 3. Live API
     headers = {}
     financial_api_key = api_key or os.environ.get("FINANCIAL_DATASETS_API_KEY")
     if financial_api_key:
@@ -118,7 +129,6 @@ def get_financial_metrics(
     if response.status_code != 200:
         return []
 
-    # Parse response with Pydantic model
     try:
         metrics_response = FinancialMetricsResponse(**response.json())
         financial_metrics = metrics_response.financial_metrics
@@ -128,8 +138,9 @@ def get_financial_metrics(
     if not financial_metrics:
         return []
 
-    # Cache the results as dicts using the comprehensive cache key
-    _cache.set_financial_metrics(cache_key, [m.model_dump() for m in financial_metrics])
+    metric_dicts = [m.model_dump() for m in financial_metrics]
+    _cache.set_financial_metrics(cache_key, metric_dicts)
+    _mongo.set_financial_metrics(cache_key, metric_dicts)
     return financial_metrics
 
 
@@ -141,15 +152,26 @@ def search_line_items(
     limit: int = 10,
     api_key: str = None,
 ) -> list[LineItem]:
-    """Fetch line items from API."""
-    # If not in cache or insufficient data, fetch from API
+    """Fetch line items from in-memory cache, MongoDB, or API (in that order)."""
+    # Sort line_items for a stable cache key regardless of caller order
+    cache_key = f"{ticker}_{'_'.join(sorted(line_items))}_{period}_{end_date}_{limit}"
+
+    # 1. In-memory cache
+    if cached_data := _cache.get_line_items(cache_key):
+        return [LineItem(**item) for item in cached_data]
+
+    # 2. MongoDB persistent cache
+    if mongo_data := _mongo.get_line_items(cache_key):
+        _cache.set_line_items(cache_key, mongo_data)
+        return [LineItem(**item) for item in mongo_data]
+
+    # 3. Live API
     headers = {}
     financial_api_key = api_key or os.environ.get("FINANCIAL_DATASETS_API_KEY")
     if financial_api_key:
         headers["X-API-KEY"] = financial_api_key
 
     url = "https://api.financialdatasets.ai/financials/search/line-items"
-
     body = {
         "tickers": [ticker],
         "line_items": line_items,
@@ -160,7 +182,7 @@ def search_line_items(
     response = _make_api_request(url, headers, method="POST", json_data=body)
     if response.status_code != 200:
         return []
-    
+
     try:
         data = response.json()
         response_model = LineItemResponse(**data)
@@ -170,8 +192,11 @@ def search_line_items(
     if not search_results:
         return []
 
-    # Cache the results
-    return search_results[:limit]
+    results = search_results[:limit]
+    item_dicts = [item.model_dump() for item in results]
+    _cache.set_line_items(cache_key, item_dicts)
+    _mongo.set_line_items(cache_key, item_dicts)
+    return results
 
 
 def get_insider_trades(
@@ -181,13 +206,17 @@ def get_insider_trades(
     limit: int = 1000,
     api_key: str = None,
 ) -> list[InsiderTrade]:
-    """Fetch insider trades from cache or API."""
-    # Create a cache key that includes all parameters to ensure exact matches
+    """Fetch insider trades from in-memory cache, MongoDB, or API (in that order)."""
     cache_key = f"{ticker}_{start_date or 'none'}_{end_date}_{limit}"
-    
-    # Check cache first - simple exact match
+
+    # 1. In-memory cache
     if cached_data := _cache.get_insider_trades(cache_key):
         return [InsiderTrade(**trade) for trade in cached_data]
+
+    # 2. MongoDB persistent cache
+    if mongo_data := _mongo.get_insider_trades(cache_key):
+        _cache.set_insider_trades(cache_key, mongo_data)
+        return [InsiderTrade(**trade) for trade in mongo_data]
 
     # If not in cache, fetch from API
     headers = {}
@@ -234,8 +263,9 @@ def get_insider_trades(
     if not all_trades:
         return []
 
-    # Cache the results using the comprehensive cache key
-    _cache.set_insider_trades(cache_key, [trade.model_dump() for trade in all_trades])
+    trade_dicts = [trade.model_dump() for trade in all_trades]
+    _cache.set_insider_trades(cache_key, trade_dicts)
+    _mongo.set_insider_trades(cache_key, trade_dicts)
     return all_trades
 
 
@@ -246,13 +276,17 @@ def get_company_news(
     limit: int = 1000,
     api_key: str = None,
 ) -> list[CompanyNews]:
-    """Fetch company news from cache or API."""
-    # Create a cache key that includes all parameters to ensure exact matches
+    """Fetch company news from in-memory cache, MongoDB, or API (in that order)."""
     cache_key = f"{ticker}_{start_date or 'none'}_{end_date}_{limit}"
-    
-    # Check cache first - simple exact match
+
+    # 1. In-memory cache
     if cached_data := _cache.get_company_news(cache_key):
         return [CompanyNews(**news) for news in cached_data]
+
+    # 2. MongoDB persistent cache
+    if mongo_data := _mongo.get_company_news(cache_key):
+        _cache.set_company_news(cache_key, mongo_data)
+        return [CompanyNews(**news) for news in mongo_data]
 
     # If not in cache, fetch from API
     headers = {}
@@ -299,8 +333,9 @@ def get_company_news(
     if not all_news:
         return []
 
-    # Cache the results using the comprehensive cache key
-    _cache.set_company_news(cache_key, [news.model_dump() for news in all_news])
+    news_dicts = [news.model_dump() for news in all_news]
+    _cache.set_company_news(cache_key, news_dicts)
+    _mongo.set_company_news(cache_key, news_dicts)
     return all_news
 
 
